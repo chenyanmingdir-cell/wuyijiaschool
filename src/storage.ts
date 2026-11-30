@@ -1,9 +1,19 @@
-import type { AppData, BackupFile } from './types';
+import type { AppData, BackupFile, ID } from './types';
 
 const DB_NAME = 'wuyijiaschool-pwa';
 const STORE_NAME = 'kv';
-const STATE_KEY = 'app-state';
-const LS_KEY = 'wuyijiaschool-pwa:app-state';
+const LEGACY_STATE_KEY = 'app-state';
+const LEGACY_LS_KEY = 'wuyijiaschool-pwa:app-state';
+const STATE_KEY_PREFIX = 'app-state:workspace:';
+const LS_KEY_PREFIX = 'wuyijiaschool-pwa:app-state:workspace:';
+
+function stateKey(workspaceId: ID) {
+  return `${STATE_KEY_PREFIX}${workspaceId}`;
+}
+
+function localStorageKey(workspaceId: ID) {
+  return `${LS_KEY_PREFIX}${workspaceId}`;
+}
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -47,31 +57,40 @@ async function setItem<T>(key: string, value: T): Promise<void> {
   });
 }
 
-export async function loadAppState<T extends AppData>(): Promise<T | null> {
+async function readCachedState<T extends AppData>(key: string, lsKey: string): Promise<T | null> {
   try {
-    const stored = await getItem<T>(STATE_KEY);
+    const stored = await getItem<T>(key);
     if (stored) return stored;
   } catch {
     // Fallback below.
   }
 
   try {
-    const raw = localStorage.getItem(LS_KEY);
+    const raw = localStorage.getItem(lsKey);
     return raw ? (JSON.parse(raw) as T) : null;
   } catch {
     return null;
   }
 }
 
-export async function saveAppState<T extends AppData>(state: T): Promise<void> {
+export async function loadAppState<T extends AppData>(workspaceId: ID): Promise<T | null> {
+  return readCachedState<T>(stateKey(workspaceId), localStorageKey(workspaceId));
+}
+
+// Only used once when upgrading from versions that stored one unscoped backup.
+export async function loadLegacyAppState<T extends AppData>(): Promise<T | null> {
+  return readCachedState<T>(LEGACY_STATE_KEY, LEGACY_LS_KEY);
+}
+
+export async function saveAppState<T extends AppData>(workspaceId: ID, state: T): Promise<void> {
   try {
-    await setItem(STATE_KEY, state);
+    await setItem(stateKey(workspaceId), state);
   } catch {
     // Ignore IndexedDB failures and use localStorage fallback.
   }
 
   try {
-    localStorage.setItem(LS_KEY, JSON.stringify(state));
+    localStorage.setItem(localStorageKey(workspaceId), JSON.stringify(state));
   } catch {
     // Last resort: nothing else to do.
   }

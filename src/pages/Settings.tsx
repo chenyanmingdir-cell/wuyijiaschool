@@ -14,7 +14,7 @@ function downloadText(filename: string, content: string, type: string) {
 }
 
 export default function Settings() {
-  const { state, flash, createCourse, createWorkspace, switchWorkspace, renameWorkspace, deleteWorkspace, exportBackup, importBackup } = useAppContext();
+  const { state, flash, createCourse, createWorkspace, switchWorkspace, renameWorkspace, deleteWorkspace, syncNow, exportBackup, importBackup } = useAppContext();
   const { data, workspaceId, workspaceName, workspaces, offline } = state;
 
   // Course editing
@@ -24,6 +24,7 @@ export default function Settings() {
   // Workspace
   const [showNewWs, setShowNewWs] = useState(false);
   const [newWsName, setNewWsName] = useState('');
+  const [syncing, setSyncing] = useState(false);
 
   // Delete confirmation
   const [deleteTargetId, setDeleteTargetId] = useState('');
@@ -61,7 +62,22 @@ export default function Settings() {
             <h2>数据版本</h2>
             <p className="muted">每个人可以有自己的数据版本，互不影响。切换后自动保存当前数据。</p>
           </div>
+          <button
+            className="ghost"
+            disabled={!workspaceId || syncing}
+            onClick={async () => {
+              setSyncing(true);
+              const ok = await syncNow();
+              setSyncing(false);
+              flash(ok ? 'success' : 'error', ok ? '已与云端同步' : '同步失败，请检查网络后重试');
+            }}
+          >
+            {syncing ? '同步中...' : '立即同步'}
+          </button>
         </div>
+        <p className="muted" style={{ marginTop: -4 }}>
+          两台手机要看到同一份数据，需要选择同一个「数据版本」；名称相同也要核对版本编号。数据会在约 5 秒内自动同步。
+        </p>
 
         {/* Current workspace + list */}
         <div className="cards">
@@ -90,6 +106,11 @@ export default function Settings() {
                   班级 {data.classes.length} · 学员 {data.students.length}
                 </span>
               </div>
+              <div className="row" style={{ marginTop: 2 }}>
+                <span className="muted" style={{ fontSize: 11 }}>
+                  版本编号 {workspaceId.slice(0, 8)}
+                </span>
+              </div>
             </div>
           ) : null}
           {workspaces.map((ws) => (
@@ -111,6 +132,9 @@ export default function Settings() {
                 <span style={{ fontSize: 12 }}>
                   班级 {ws.data.classes.length} · 学员 {ws.data.students.length}
                 </span>
+              </div>
+              <div className="row" style={{ marginTop: 2 }}>
+                <span className="muted" style={{ fontSize: 11 }}>版本编号 {ws.id.slice(0, 8)}</span>
               </div>
               <div className="actions-row" style={{ marginTop: 8 }}>
                 {ws.id !== workspaceId ? (

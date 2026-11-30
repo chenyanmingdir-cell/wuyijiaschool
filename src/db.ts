@@ -61,6 +61,23 @@ export async function listWorkspaces(): Promise<Workspace[]> {
     });
 }
 
+export async function getWorkspace(id: string): Promise<Workspace | null> {
+  const { data, error } = await supabase
+    .from('workspaces')
+    .select('*')
+    .eq('id', id)
+    .maybeSingle();
+
+  if (error) throw error;
+  if (!data) return null;
+
+  const workspace = toWorkspace(data as DbWorkspace);
+  if (!belongsToThisApp(workspace.data) || !isValidAppData(workspace.data)) {
+    throw new Error('当前数据版本格式不兼容');
+  }
+  return workspace;
+}
+
 export async function createWorkspace(name: string, initialData: AppData): Promise<Workspace> {
   const { crypto } = window;
   const id = crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;

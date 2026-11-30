@@ -6,7 +6,7 @@ import './styles.css';
 async function registerServiceWorker() {
   if ('serviceWorker' in navigator) {
     try {
-      await navigator.serviceWorker.register('/sw.js');
+      await navigator.serviceWorker.register(new URL('sw.js', document.baseURI).href);
     } catch {
       // PWA still works without SW during local development.
     }

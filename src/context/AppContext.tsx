@@ -95,6 +95,25 @@ function persistWorkspaceMeta(id: string, name: string) {
   localStorage.setItem(WS_NAME_KEY, name);
 }
 
+function isUsableData(data: AppData | null): data is AppData {
+  return !!(
+    data &&
+    data.version === 1 &&
+    Array.isArray(data.classes)
+  );
+}
+
+async function loadLocalCopy(workspaceId: ID, allowLegacy = false): Promise<AppData | null> {
+  const scoped = await storage.loadAppState<AppData>(workspaceId).catch(() => null);
+  if (isUsableData(scoped)) return scoped;
+
+  if (!allowLegacy) return null;
+
+  // One-time migration from the old unscoped local cache.
+  const legacy = await storage.loadLegacyAppState<AppData>().catch(() => null);
+  return isUsableData(legacy) ? legacy : null;
+}
+
 // ============================================================
 // AppState (combined)
 // ============================================================
@@ -125,6 +144,7 @@ interface AppContextValue {
   renameWorkspace: (id: ID, name: string) => Promise<void>;
   switchWorkspace: (id: ID) => Promise<void>;
   deleteWorkspace: (id: ID) => Promise<void>;
+  syncNow: () => Promise<boolean>;
 
   // CRUD - all sync (auto-save handles persistence)
   createCourse: (name: string) => void;
@@ -170,18 +190,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [workspaceName, setWorkspaceName] = useState('');
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [offline, setOfflineState] = useState(false);
-  const offlineRef = useRef(false);
   const dataRef = useRef(data);
+  const workspaceIdRef = useRef(workspaceId);
+  const workspaceNameRef = useRef(workspaceName);
   dataRef.current = data;
+  workspaceIdRef.current = workspaceId;
+  workspaceNameRef.current = workspaceName;
 
-  function setOfflineMode(v: boolean) {
-    offlineRef.current = v;
+  const setOfflineMode = useCallback((v: boolean) => {
     setOfflineState(v);
-  }
+  }, []);
 
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const saveVersion = useRef(0);
   const initDone = useRef(false);
+  const syncReady = useRef(false);
+  const lastSyncedData = useRef<AppData | null>(null);
+  const syncPromise = useRef<Promise<boolean> | null>(null);
 
   const state: AppState = { ...ui, offline, data, workspaceId, workspaceName, workspaces };
 
@@ -195,6 +219,80 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const t = setTimeout(() => uiDispatch({ type: 'SET_FLASH', flash: null }), 3000);
     return () => clearTimeout(t);
   }, [state.flash]);
+
+  const applyRemoteWorkspace = useCallback((remote: Workspace): boolean => {
+    if (workspaceIdRef.current !== remote.id) return false;
+
+    const local = dataRef.current;
+    const localUpdatedAt = local.updatedAt || '';
+    const remoteUpdatedAt = remote.data.updatedAt || '';
+    if (localUpdatedAt > remoteUpdatedAt) return false;
+
+    if (localUpdatedAt !== remoteUpdatedAt) {
+      dataRef.current = remote.data;
+      lastSyncedData.current = remote.data;
+      setData(remote.data);
+      storage.saveAppState(remote.id, remote.data).catch(() => {});
+    }
+
+    workspaceNameRef.current = remote.name;
+    setWorkspaceName(remote.name);
+    localStorage.setItem(WS_NAME_KEY, remote.name);
+    setWorkspaces(prev => {
+      if (!prev.some(ws => ws.id === remote.id)) return [...prev, remote];
+      return prev.map(ws => ws.id === remote.id ? remote : ws);
+    });
+    return true;
+  }, []);
+
+  const syncNow = useCallback(async (): Promise<boolean> => {
+    if (syncPromise.current) return syncPromise.current;
+
+    const task = (async () => {
+      const id = workspaceIdRef.current;
+      if (!id || id === LOCAL_WS_ID) return false;
+
+      try {
+        const remote = await db.getWorkspace(id);
+        if (!remote) throw new Error('云端找不到当前数据版本');
+        if (workspaceIdRef.current !== id) return false;
+
+        const localUpdatedAt = dataRef.current.updatedAt || '';
+        const remoteUpdatedAt = remote.data.updatedAt || '';
+
+        // Do not let a stale local snapshot overwrite another device's edits.
+        if (remoteUpdatedAt > localUpdatedAt) {
+          applyRemoteWorkspace(remote);
+        } else if (localUpdatedAt > remoteUpdatedAt) {
+          const snapshot = dataRef.current;
+          const name = workspaceNameRef.current;
+          await db.saveWorkspace(id, name, snapshot);
+          if (dataRef.current === snapshot) {
+            lastSyncedData.current = snapshot;
+          }
+          setWorkspaces(prev => prev.map(ws =>
+            ws.id === id ? { ...ws, name, data: snapshot } : ws
+          ));
+        } else {
+          lastSyncedData.current = dataRef.current;
+          setWorkspaces(prev => prev.map(ws => ws.id === id ? { ...ws, name: remote.name, data: remote.data } : ws));
+        }
+
+        setOfflineMode(false);
+        return true;
+      } catch {
+        setOfflineMode(true);
+        return false;
+      }
+    })();
+
+    syncPromise.current = task;
+    try {
+      return await task;
+    } finally {
+      if (syncPromise.current === task) syncPromise.current = null;
+    }
+  }, [applyRemoteWorkspace, setOfflineMode]);
 
   // ---- Init ----
   useEffect(() => {
@@ -212,32 +310,43 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (!targetWs) targetWs = list[0];
 
         if (targetWs && targetWs.data && targetWs.data.version === 1 && Array.isArray(targetWs.data.classes)) {
-          // If this device was used offline after the last cloud sync, prefer the newer local copy
-          const localData = await storage.loadAppState<AppData>().catch(() => null);
+          // The local cache is scoped by workspace id, so one data version can
+          // never accidentally overwrite another on the same device.
+          const localData = await loadLocalCopy(targetWs.id, savedId === targetWs.id);
           const localNewer = !!(
-            localData && localData.version === 1 && Array.isArray(localData.classes)
+            isUsableData(localData)
             && localData.updatedAt && targetWs.data.updatedAt
             && localData.updatedAt > targetWs.data.updatedAt
           );
 
           if (localNewer) {
             console.warn('[AppContext] 本地数据比云端新，使用本地数据并同步到云端');
+            workspaceIdRef.current = targetWs.id;
+            workspaceNameRef.current = targetWs.name;
+            dataRef.current = localData;
             setWorkspaces(list);
             setWorkspaceId(targetWs.id);
             setWorkspaceName(targetWs.name);
             setData(localData);
             persistWorkspaceMeta(targetWs.id, targetWs.name);
+            storage.saveAppState(targetWs.id, localData).catch(() => {});
             try {
               await db.saveWorkspace(targetWs.id, targetWs.name, localData);
-            } catch { /* will retry on next refresh */ }
+              lastSyncedData.current = localData;
+            } catch {
+              setOfflineMode(true);
+            }
           } else {
+            workspaceIdRef.current = targetWs.id;
+            workspaceNameRef.current = targetWs.name;
+            dataRef.current = targetWs.data;
             setWorkspaces(list);
             setWorkspaceId(targetWs.id);
             setWorkspaceName(targetWs.name);
             setData(targetWs.data);
             persistWorkspaceMeta(targetWs.id, targetWs.name);
-            // Save local backup
-            storage.saveAppState(targetWs.data).catch(() => {});
+            lastSyncedData.current = targetWs.data;
+            storage.saveAppState(targetWs.id, targetWs.data).catch(() => {});
           }
         } else if (targetWs) {
           // Workspace exists but data is corrupted — skip it and fall back to empty
@@ -246,18 +355,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
           setWorkspaceId('');
           setWorkspaceName('');
           setData(createEmptyData());
+          workspaceIdRef.current = '';
+          workspaceNameRef.current = '';
           localStorage.removeItem(WS_KEY);
           localStorage.removeItem(WS_NAME_KEY);
         } else {
           // No Supabase workspaces: try local backup
-          const localData = await storage.loadAppState<AppData>().catch(() => null);
-          if (localData && localData.version === 1 && Array.isArray(localData.classes) && savedId) {
+          const localData = savedId ? await loadLocalCopy(savedId, true) : null;
+          if (isUsableData(localData) && savedId) {
             // The cloud workspace is gone but this device still has a usable copy
             console.warn('[AppContext] 云端无此工作区，已从本地备份恢复（本地模式）');
+            workspaceIdRef.current = savedId;
+            workspaceNameRef.current = savedName || '本地数据';
+            dataRef.current = localData;
             setWorkspaces([]);
-            setWorkspaceId(LOCAL_WS_ID);
+            setWorkspaceId(savedId);
             setWorkspaceName(savedName || '本地数据');
             setData(localData);
+            lastSyncedData.current = null;
             setOfflineMode(true);
           } else {
             // No workspaces at all: let user create one via onboarding
@@ -265,19 +380,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
             setWorkspaceId('');
             setWorkspaceName('');
             setData(createEmptyData());
+            workspaceIdRef.current = '';
+            workspaceNameRef.current = '';
           }
         }
       } catch {
         // Supabase offline/unreachable: try local backup and enter the app
-        const localData = await storage.loadAppState<AppData>().catch(() => null);
-        if (localData && localData.version === 1 && Array.isArray(localData.classes)) {
-          const savedId = localStorage.getItem(WS_KEY);
-          const savedName = localStorage.getItem(WS_NAME_KEY) || '';
+        const savedId = localStorage.getItem(WS_KEY);
+        const savedName = localStorage.getItem(WS_NAME_KEY) || '';
+        const localData = savedId ? await loadLocalCopy(savedId, true) : null;
+        if (isUsableData(localData) && savedId) {
           console.warn('[AppContext] Supabase 不可用，已进入离线模式并使用本地备份');
+          workspaceIdRef.current = savedId;
+          workspaceNameRef.current = savedName || '本地数据（离线）';
+          dataRef.current = localData;
           setWorkspaces([]);
           setWorkspaceId(savedId && savedId !== LOCAL_WS_ID ? savedId : LOCAL_WS_ID);
           setWorkspaceName(savedName || '本地数据（离线）');
           setData(localData);
+          lastSyncedData.current = null;
           setOfflineMode(true);
         } else {
           // No local backup at all: keep empty onboarding state
@@ -285,75 +406,60 @@ export function AppProvider({ children }: { children: ReactNode }) {
           setWorkspaceId('');
           setWorkspaceName('');
           setData(createEmptyData());
+          workspaceIdRef.current = '';
+          workspaceNameRef.current = '';
           setOfflineMode(true);
         }
       } finally {
+        syncReady.current = true;
         uiDispatch({ type: 'INIT_DONE' });
       }
     })();
   }, []);
 
-  // ---- Auto-save (debounced) ----
+  // ---- Cloud sync: pull remote edits, and push local edits ----
   useEffect(() => {
-    if (!workspaceId) return;
+    if (!ui.ready || !workspaceId) return;
 
-    // Refresh workspaces list periodically
-    const refreshList = async () => {
-      try {
-        const list = await db.listWorkspaces();
-        setWorkspaces(list);
-        // Keep name in sync
-        const current = list.find(w => w.id === workspaceId);
-        if (current && current.name !== workspaceName) {
-          setWorkspaceName(current.name);
-          localStorage.setItem(WS_NAME_KEY, current.name);
-        }
-        // Cloud reachable again: leave offline mode and push any offline edits
-        if (offlineRef.current) {
-          setOfflineMode(false);
-          if (workspaceId !== LOCAL_WS_ID) {
-            const latest = dataRef.current;
-            const cloudWs = list.find(w => w.id === workspaceId);
-            const cloudData = cloudWs?.data;
-            const localNewer = cloudData && latest.updatedAt && cloudData.updatedAt
-              ? latest.updatedAt > cloudData.updatedAt
-              : true;
-            if (localNewer) {
-              try {
-                await db.saveWorkspace(workspaceId, workspaceName, latest);
-                console.log('[AppContext] 云端已恢复，离线数据已同步');
-              } catch { /* still offline, will retry later */ }
-            }
-          }
-        }
-      } catch { /* ignore */ }
+    const runWhenVisible = () => {
+      if (document.visibilityState === 'visible') void syncNow();
     };
 
-    const listTimer = setInterval(refreshList, 15000);
-    return () => clearInterval(listTimer);
-  }, [workspaceId, workspaceName]);
+    runWhenVisible();
+    const syncTimer = setInterval(runWhenVisible, 5000);
+    window.addEventListener('online', runWhenVisible);
+    window.addEventListener('focus', runWhenVisible);
+    document.addEventListener('visibilitychange', runWhenVisible);
+
+    return () => {
+      clearInterval(syncTimer);
+      window.removeEventListener('online', runWhenVisible);
+      window.removeEventListener('focus', runWhenVisible);
+      document.removeEventListener('visibilitychange', runWhenVisible);
+    };
+  }, [ui.ready, workspaceId, syncNow]);
 
   // Debounced save
   useEffect(() => {
     if (!workspaceId) return;
-    saveVersion.current += 1;
-    const v = saveVersion.current;
 
     // Always save to local backup immediately (fast, no network)
-    storage.saveAppState(data).catch(() => {});
+    storage.saveAppState(workspaceId, data).catch(() => {});
+
+    // Remote data was just applied or the workspace was just opened.
+    if (!syncReady.current || workspaceId === LOCAL_WS_ID || data === lastSyncedData.current) {
+      return;
+    }
 
     if (saveTimer.current) clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(async () => {
-      if (v !== saveVersion.current) return; // newer save is pending
-      try {
-        await db.saveWorkspace(workspaceId, workspaceName, data);
-      } catch { /* ignore */ }
+    saveTimer.current = setTimeout(() => {
+      void syncNow();
     }, 2000);
 
     return () => {
       if (saveTimer.current) clearTimeout(saveTimer.current);
     };
-  }, [data, workspaceId, workspaceName]);
+  }, [data, workspaceId, syncNow]);
 
   // ---- Utility ----
   const updateData = useCallback((updater: (prev: AppData) => AppData) => {
@@ -366,32 +472,58 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (!trimmed) { flash('error', '名称不能为空'); return; }
     try {
       const ws = await db.createWorkspace(trimmed, createEmptyData());
+      workspaceIdRef.current = ws.id;
+      workspaceNameRef.current = ws.name;
+      dataRef.current = ws.data;
+      lastSyncedData.current = ws.data;
       setWorkspaces(prev => [...prev, ws]);
       setWorkspaceId(ws.id);
       setWorkspaceName(ws.name);
       setData(ws.data);
       persistWorkspaceMeta(ws.id, ws.name);
+      storage.saveAppState(ws.id, ws.data).catch(() => {});
       setOfflineMode(false);
       flash('success', `已创建「${trimmed}」`);
     } catch {
       flash('error', '创建失败，请重试');
     }
-  }, [flash]);
+  }, [flash, setOfflineMode]);
 
   const switchWorkspace = useCallback(async (id: ID) => {
-    // Save current workspace first
     if (workspaceId && workspaceId !== id) {
-      try { await db.saveWorkspace(workspaceId, workspaceName, data); } catch { /* ok */ }
+      await syncNow();
     }
-    const target = workspaces.find(w => w.id === id);
+
+    let target = workspaces.find(w => w.id === id);
     if (!target) return;
+
+    // Read the selected version again so switching devices never opens an old
+    // in-memory workspace snapshot.
+    try {
+      const remote = await db.getWorkspace(id);
+      if (remote) {
+        target = remote;
+        setWorkspaces(prev => {
+          if (!prev.some(ws => ws.id === id)) return [...prev, remote];
+          return prev.map(ws => ws.id === id ? remote : ws);
+        });
+      }
+      setOfflineMode(false);
+    } catch {
+      setOfflineMode(true);
+    }
+
+    workspaceIdRef.current = id;
+    workspaceNameRef.current = target.name;
+    dataRef.current = target.data;
+    lastSyncedData.current = target.data;
     setWorkspaceId(id);
     setWorkspaceName(target.name);
     setData(target.data);
     persistWorkspaceMeta(id, target.name);
-    setOfflineMode(false);
+    storage.saveAppState(id, target.data).catch(() => {});
     flash('info', `已切换到「${target.name}」`);
-  }, [workspaceId, workspaceName, data, workspaces, flash]);
+  }, [workspaceId, workspaces, flash, setOfflineMode, syncNow]);
 
   const deleteWorkspace = useCallback(async (id: ID) => {
     if (workspaces.length <= 1) { flash('error', '至少保留一个工作区'); return; }
@@ -401,17 +533,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setWorkspaces(rest);
       if (id === workspaceId) {
         const next = rest[0];
+        workspaceIdRef.current = next.id;
+        workspaceNameRef.current = next.name;
+        dataRef.current = next.data;
+        lastSyncedData.current = next.data;
         setWorkspaceId(next.id);
         setWorkspaceName(next.name);
         setData(next.data);
         persistWorkspaceMeta(next.id, next.name);
+        storage.saveAppState(next.id, next.data).catch(() => {});
       }
       setOfflineMode(false);
       flash('success', '已删除工作区');
     } catch {
       flash('error', '删除失败，请重试');
     }
-  }, [workspaces, workspaceId, flash]);
+  }, [workspaces, workspaceId, flash, setOfflineMode]);
 
   const renameWorkspace = useCallback(async (id: ID, name: string) => {
     const trimmed = name.trim();
@@ -419,6 +556,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     try {
         if (id === workspaceId) {
           await db.saveWorkspace(id, trimmed, data);
+          workspaceNameRef.current = trimmed;
           setWorkspaceName(trimmed);
           localStorage.setItem(WS_NAME_KEY, trimmed);
           setOfflineMode(false);
@@ -432,7 +570,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     } catch {
       flash('error', '重命名失败，请重试');
     }
-  }, [workspaces, workspaceId, workspaceName, data, flash]);
+  }, [workspaces, workspaceId, data, flash, setOfflineMode]);
 
   // ---- CRUD: Course (sync) ----
   const createCourse = useCallback((name: string) => {
@@ -817,7 +955,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const parsed = JSON.parse(text) as BackupFile;
       if (parsed.app !== 'wuyijiaschool-pwa') throw new Error('备份文件不是舞艺嘉 PWA 数据');
       if (!parsed.data || parsed.data.version !== 1) throw new Error('备份文件版本不正确');
-      setData(parsed.data);
+      setData({ ...parsed.data, updatedAt: new Date().toISOString() });
       flash('success', '已导入备份');
     } catch (e) {
       flash('error', e instanceof Error ? e.message : '导入失败');
@@ -837,7 +975,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const value: AppContextValue = {
     state,
     flash, setTab, setDate, setClassId, openStudentCalendar, closeStudentCalendar,
-    createWorkspace, switchWorkspace, renameWorkspace, deleteWorkspace,
+    createWorkspace, switchWorkspace, renameWorkspace, deleteWorkspace, syncNow,
     createCourse, updateCourse, deleteCourse,
     createClass, updateClass, deleteClass,
     createStudent, attachStudent, removeStudent, updateStudent,

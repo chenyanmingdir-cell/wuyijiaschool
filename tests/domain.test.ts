@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   appDataEqual,
+  attachExistingStudent,
   attendanceBusinessKey,
+  deleteClassPreservingLearnersAndCards,
+  detachStudentFromClass,
   ensureSyncMetadata,
   mergeAppData,
   repairAppData,
@@ -212,4 +215,47 @@ test('forced replacement tombstones removed records and gives imported records n
   assert.ok(imported.sync?.tombstones.students['student-1']);
   assert.ok(imported.sync?.tombstones.courseCards['card-1']);
   assert.match(imported.sync!.recordVersions.students['student-2'], /#phone-a$/);
+});
+
+test('adding an existing student to a new class is explicit and idempotent', () => {
+  const data = fixture();
+  data.classes.push({
+    id: 'class-2',
+    name: '升级班',
+    courseId: 'course-1',
+    createdAt: '2026-02-01T00:00:00.000Z',
+    studentIds: [],
+  });
+
+  const added = attachExistingStudent(data, 'class-2', 'student-1');
+  const twice = attachExistingStudent(added, 'class-2', 'student-1');
+  assert.deepEqual(twice.classes.find((item) => item.id === 'class-2')?.studentIds, ['student-1']);
+  assert.deepEqual(twice.students.find((item) => item.id === 'student-1')?.classIds, ['class-1', 'class-2']);
+  assert.equal(twice.students.length, data.students.length);
+});
+
+test('removing a student from the only class keeps the learner, cards and history', () => {
+  const data = fixture();
+  data.attendanceRecords.push(attendance('attendance-1'));
+  data.courseCards[0].usedClasses = 1;
+
+  const detached = detachStudentFromClass(data, 'class-1', 'student-1');
+  assert.ok(detached.students.some((item) => item.id === 'student-1'));
+  assert.deepEqual(detached.students.find((item) => item.id === 'student-1')?.classIds, []);
+  assert.ok(detached.courseCards.some((card) => card.id === 'card-1'));
+  assert.equal(detached.attendanceRecords.length, 1);
+});
+
+test('deleting a class preserves learner identities and purchased cards while refunding removed usage', () => {
+  const data = fixture();
+  data.attendanceRecords.push(attendance('attendance-1'));
+  data.courseCards[0].usedClasses = 1;
+
+  const withoutClass = deleteClassPreservingLearnersAndCards(data, 'class-1');
+  const repaired = repairAppData(withoutClass, 'phone-a', '2026-12-17T10:00:00.000Z').data;
+  assert.ok(repaired.students.some((item) => item.id === 'student-1'));
+  assert.deepEqual(repaired.students.find((item) => item.id === 'student-1')?.classIds, []);
+  assert.ok(repaired.courseCards.some((card) => card.id === 'card-1'));
+  assert.equal(repaired.courseCards.find((card) => card.id === 'card-1')?.usedClasses, 0);
+  assert.equal(repaired.attendanceRecords.length, 0);
 });

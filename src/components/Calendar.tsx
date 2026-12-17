@@ -23,6 +23,17 @@ function buildMonthDays(monthStart: Date): Date[] {
 export default function Calendar({ selectedDate, onSelectDate, markers }: CalendarProps) {
   const [monthCursor, setMonthCursor] = useState(() => startOfMonth(new Date(selectedDate)));
   const monthDays = buildMonthDays(monthCursor);
+  const changeMonth = (offset: number) => {
+    const nextMonth = addMonths(monthCursor, offset);
+    const selectedDay = Number(selectedDate.slice(8, 10)) || 1;
+    const lastDay = new Date(nextMonth.getFullYear(), nextMonth.getMonth() + 1, 0).getDate();
+    setMonthCursor(nextMonth);
+    onSelectDate(isoDateOnly(new Date(
+      nextMonth.getFullYear(),
+      nextMonth.getMonth(),
+      Math.min(selectedDay, lastDay),
+    )));
+  };
 
   return (
     <div>
@@ -41,7 +52,7 @@ export default function Calendar({ selectedDate, onSelectDate, markers }: Calend
 
       <div className="panel-head" style={{ justifyContent: 'center', gap: 16 }}>
         <button
-          onClick={() => setMonthCursor(addMonths(monthCursor, -1))}
+          onClick={() => changeMonth(-1)}
           aria-label="上个月"
           style={{
             background: 'transparent',
@@ -59,7 +70,7 @@ export default function Calendar({ selectedDate, onSelectDate, markers }: Calend
         </button>
         <strong style={{ fontSize: 15, minWidth: 90, textAlign: 'center' }}>{formatMonth(monthCursor)}</strong>
         <button
-          onClick={() => setMonthCursor(addMonths(monthCursor, 1))}
+          onClick={() => changeMonth(1)}
           aria-label="下个月"
           style={{
             background: 'transparent',

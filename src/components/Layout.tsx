@@ -82,7 +82,10 @@ export default function Layout({ children }: { children: ReactNode }) {
               flex: 1, overflowY: 'auto',
               padding: '12px calc(16px + var(--safe-right)) calc(24px + var(--safe-bottom)) calc(16px + var(--safe-left))',
             }}>
-              <StudentCalendarScreen studentId={state.activeStudentCalendarId} />
+              <StudentCalendarScreen
+                key={state.activeStudentCalendarId}
+                studentId={state.activeStudentCalendarId}
+              />
             </div>
           </div>
         </div>

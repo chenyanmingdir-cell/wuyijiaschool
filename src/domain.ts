@@ -391,6 +391,68 @@ export function repairAppData(
   return { data: repaired, summary: cleaned.summary };
 }
 
+export function attachExistingStudent(
+  data: AppData,
+  classId: ID,
+  studentId: ID,
+): AppData {
+  const schoolClass = data.classes.find((item) => item.id === classId);
+  const student = data.students.find((item) => item.id === studentId);
+  if (!schoolClass || !student) return data;
+  if (schoolClass.studentIds.includes(studentId) && student.classIds.includes(classId)) return data;
+
+  return {
+    ...data,
+    classes: data.classes.map((item) => item.id === classId
+      ? { ...item, studentIds: [...new Set([...item.studentIds, studentId])] }
+      : item),
+    students: data.students.map((item) => item.id === studentId
+      ? { ...item, classIds: [...new Set([...item.classIds, classId])] }
+      : item),
+  };
+}
+
+export function detachStudentFromClass(
+  data: AppData,
+  classId: ID,
+  studentId: ID,
+): AppData {
+  const schoolClass = data.classes.find((item) => item.id === classId);
+  const student = data.students.find((item) => item.id === studentId);
+  if (!schoolClass || !student) return data;
+
+  return {
+    ...data,
+    classes: data.classes.map((item) => item.id === classId
+      ? { ...item, studentIds: item.studentIds.filter((id) => id !== studentId) }
+      : item),
+    students: data.students.map((item) => item.id === studentId
+      ? { ...item, classIds: item.classIds.filter((id) => id !== classId) }
+      : item),
+  };
+}
+
+/**
+ * Deletes the teaching container and its attendance/homework, but preserves
+ * learner identities and purchased course cards.
+ */
+export function deleteClassPreservingLearnersAndCards(
+  data: AppData,
+  classId: ID,
+): AppData {
+  if (!data.classes.some((item) => item.id === classId)) return data;
+  return {
+    ...data,
+    classes: data.classes.filter((item) => item.id !== classId),
+    students: data.students.map((student) => ({
+      ...student,
+      classIds: student.classIds.filter((id) => id !== classId),
+    })),
+    attendanceRecords: data.attendanceRecords.filter((record) => record.classId !== classId),
+    homeworkRecords: data.homeworkRecords.filter((record) => record.classId !== classId),
+  };
+}
+
 function mergeMeta(
   local: AppDataSync,
   remote: AppDataSync,

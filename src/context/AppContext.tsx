@@ -7,7 +7,10 @@ import type {
 import { createEmptyData, isoDateOnly, uid, sortCourseCardsFIFO } from '../utils';
 import {
   appDataEqual,
+  attachExistingStudent,
   attendanceBusinessKey,
+  deleteClassPreservingLearnersAndCards,
+  detachStudentFromClass,
   ensureSyncMetadata,
   hasSyncMetadata,
   homeworkBusinessKey,
@@ -729,39 +732,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
     updateData(prev => {
       const target = prev.classes.find(c => c.id === classId);
       if (!target) return prev;
-      const rest = prev.classes.filter(c => c.id !== classId);
-      const updatedStudents = prev.students.map(s => ({
-        ...s, classIds: s.classIds.filter(id => id !== classId),
-      }));
-      const orphanIds = updatedStudents.filter(s => s.classIds.length === 0).map(s => s.id);
-
-      // For non-orphan students, find course cards for courses they no longer have any class in
-      const staleCardIds = new Set<string>();
-      for (const s of updatedStudents) {
-        if (s.classIds.length === 0) continue; // orphan, already handled
-        // Remaining course IDs for this student
-        const remainingCourseIds = new Set(
-          s.classIds.map(cid => rest.find(c => c.id === cid)?.courseId).filter(Boolean)
-        );
-        // Mark cards for removal if the course is no longer associated with any of the student's classes
-        for (const cc of prev.courseCards) {
-          if (cc.studentId === s.id && !remainingCourseIds.has(cc.courseId)) {
-            staleCardIds.add(cc.id);
-          }
-        }
-      }
-
       uiDispatch({ type: 'SET_CLASS_ID', id: '' });
-      return repairAppData({
-        ...prev,
-        classes: rest,
-        students: updatedStudents.filter(s => s.classIds.length > 0),
-        courseCards: prev.courseCards.filter(cc =>
-          !orphanIds.includes(cc.studentId) && !staleCardIds.has(cc.id)
-        ),
-        attendanceRecords: prev.attendanceRecords.filter(r => r.classId !== classId && !orphanIds.includes(r.studentId)),
-        homeworkRecords: prev.homeworkRecords.filter(r => r.classId !== classId && !orphanIds.includes(r.studentId)),
-      }, syncClientId.current).data;
+      return repairAppData(
+        deleteClassPreservingLearnersAndCards(prev, classId),
+        syncClientId.current,
+      ).data;
     });
     flash('success', '已删除班级');
   }, [flash, updateData]);
@@ -774,29 +749,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     updateData(prev => {
       const classItem = prev.classes.find(c => c.id === classId);
       const classCourseId = classItem?.courseId ?? '';
-
-      // Same-name merge
-      const existing = prev.students.find(s => s.name === trimmed);
-      if (existing) {
-        if (existing.classIds.includes(classId)) {
-          flash('info', '该学员已在此班级中');
-          return prev;
-        }
-        const newCards = prev.courseCards;
-        let newCard: CourseCard | null = null;
-        if (!newCards.some(cc => cc.studentId === existing.id && cc.courseId === classCourseId) && classCourseId && purchasedClasses > 0) {
-          newCard = { id: uid(), studentId: existing.id, courseId: classCourseId, purchasedAt: isoDateOnly(new Date()), purchasedClasses, usedClasses: 0, createdAt: new Date().toISOString() };
-        }
-        flash('success', `已将 ${trimmed} 加入班级（合并已有学员）`);
-        return {
-          ...prev,
-          classes: prev.classes.map(c => c.id === classId ? { ...c, studentIds: [...c.studentIds, existing.id] } : c),
-          students: prev.students.map(s => s.id === existing.id ? { ...s, classIds: [...s.classIds, classId] } : s),
-          courseCards: newCard ? [...prev.courseCards, newCard] : prev.courseCards,
-        };
-      }
-
-      // New student
       const studentId = uid();
       const student: Student = { id: studentId, name: trimmed, phone: phone.trim(), note: note.trim(), createdAt: new Date().toISOString(), classIds: [classId] };
       const cards: CourseCard[] = (classCourseId && purchasedClasses > 0)
@@ -818,30 +770,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
         flash('info', '该学员已在此班级中');
         return prev;
       }
-      flash('success', '已加入班级');
-      return {
-        ...prev,
-        classes: prev.classes.map(c => c.id === classId ? { ...c, studentIds: [...c.studentIds, studentId] } : c),
-        students: prev.students.map(s => s.id === studentId ? { ...s, classIds: [...s.classIds, classId] } : s),
-      };
+      const targetClass = prev.classes.find(c => c.id === classId);
+      const hasCourseCard = prev.courseCards.some(cc =>
+        cc.studentId === studentId && cc.courseId === targetClass?.courseId
+      );
+      flash(
+        hasCourseCard ? 'success' : 'info',
+        hasCourseCard ? '已加入班级' : '已加入班级；该课程暂无课时卡，请记得购买',
+      );
+      return attachExistingStudent(prev, classId, studentId);
     });
   }, [flash, updateData]);
 
   const removeStudent = useCallback((classId: ID, studentId: ID) => {
     updateData(prev => {
-      const updatedStudents = prev.students.map(s =>
-        s.id === studentId ? { ...s, classIds: s.classIds.filter(id => id !== classId) } : s
-      );
-      const isOrphan = updatedStudents.find(s => s.id === studentId)?.classIds.length === 0;
       flash('success', '已移出班级');
-      return {
-        ...prev,
-        classes: prev.classes.map(c => c.id === classId ? { ...c, studentIds: c.studentIds.filter(id => id !== studentId) } : c),
-        students: isOrphan ? updatedStudents.filter(s => s.id !== studentId) : updatedStudents,
-        courseCards: isOrphan ? prev.courseCards.filter(cc => cc.studentId !== studentId) : prev.courseCards,
-        attendanceRecords: isOrphan ? prev.attendanceRecords.filter(r => r.studentId !== studentId) : prev.attendanceRecords,
-        homeworkRecords: isOrphan ? prev.homeworkRecords.filter(r => r.studentId !== studentId) : prev.homeworkRecords,
-      };
+      return detachStudentFromClass(prev, classId, studentId);
     });
   }, [flash, updateData]);
 
@@ -850,31 +794,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (!trimmed) { flash('error', '学员姓名不能为空'); return; }
 
     updateData(prev => {
-      const other = prev.students.find(s => s.id !== studentId && s.name === trimmed);
-      if (other) {
-        // Merge
-        const merged = prev.students.find(s => s.id === studentId);
-        if (!merged) return prev;
-        const mergedClassIds = [...new Set([...other.classIds, ...merged.classIds])];
-        const survivingId = other.id;
-        const mergedId = studentId;
-        flash('success', `已与 ${trimmed} 合并`);
-        return repairAppData({
-          ...prev,
-          students: prev.students
-            .filter(s => s.id !== mergedId)
-            .map(s => s.id === survivingId ? { ...s, name: trimmed, phone: phone.trim(), note: note.trim(), classIds: mergedClassIds } : s),
-          classes: prev.classes.map(c => ({
-            ...c,
-            studentIds: c.studentIds.includes(mergedId)
-              ? [...new Set(c.studentIds.filter(sid => sid !== mergedId).concat(survivingId))]
-              : c.studentIds,
-          })),
-          courseCards: prev.courseCards.map(cc => cc.studentId === mergedId ? { ...cc, studentId: survivingId } : cc),
-          attendanceRecords: prev.attendanceRecords.map(r => r.studentId === mergedId ? { ...r, studentId: survivingId } : r),
-          homeworkRecords: prev.homeworkRecords.map(r => r.studentId === mergedId ? { ...r, studentId: survivingId } : r),
-        }, syncClientId.current).data;
-      }
       flash('success', '已更新学员');
       return {
         ...prev,

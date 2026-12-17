@@ -62,6 +62,20 @@ export interface HomeworkRecord {
 
 export const APP_NAME = 'wuyijiaschool';
 
+export type SyncCollection =
+  | 'courses'
+  | 'classes'
+  | 'students'
+  | 'courseCards'
+  | 'attendanceRecords'
+  | 'homeworkRecords';
+
+export interface AppDataSync {
+  clock: number;
+  recordVersions: Record<SyncCollection, Record<ID, string>>;
+  tombstones: Record<SyncCollection, Record<ID, string>>;
+}
+
 export interface AppData {
   version: 1;
   app_name: string;
@@ -72,6 +86,7 @@ export interface AppData {
   courseCards: CourseCard[];
   attendanceRecords: AttendanceRecord[];
   homeworkRecords: HomeworkRecord[];
+  sync?: AppDataSync;
 }
 
 export interface BackupFile {

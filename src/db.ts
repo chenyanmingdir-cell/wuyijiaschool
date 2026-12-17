@@ -6,6 +6,13 @@ export { supabase };
 
 type DbWorkspace = { id: string; name: string; data: AppData; created_at: string };
 
+export class WorkspaceConflictError extends Error {
+  constructor() {
+    super('云端数据已被另一台设备更新');
+    this.name = 'WorkspaceConflictError';
+  }
+}
+
 function toWorkspace(db: DbWorkspace): Workspace {
   return {
     id: db.id,
@@ -92,13 +99,22 @@ export async function createWorkspace(name: string, initialData: AppData): Promi
   return toWorkspace(data as DbWorkspace);
 }
 
-export async function saveWorkspace(id: string, name: string, data: AppData): Promise<void> {
-  const { error } = await supabase
+export async function saveWorkspace(
+  id: string,
+  name: string,
+  data: AppData,
+  expectedRevision?: string,
+): Promise<Workspace> {
+  const base = supabase
     .from('workspaces')
     .update({ name, data, created_at: new Date().toISOString() })
     .eq('id', id);
+  const query = expectedRevision ? base.eq('created_at', expectedRevision) : base;
+  const { data: rows, error } = await query.select('*');
 
   if (error) throw error;
+  if (!rows?.length) throw new WorkspaceConflictError();
+  return toWorkspace(rows[0] as DbWorkspace);
 }
 
 export async function deleteWorkspace(id: string): Promise<void> {

@@ -5,6 +5,17 @@ import type {
   ID, SchoolClass, Student, BackupFile, Workspace
 } from '../types';
 import { createEmptyData, isoDateOnly, uid, sortCourseCardsFIFO } from '../utils';
+import {
+  appDataEqual,
+  attendanceBusinessKey,
+  ensureSyncMetadata,
+  hasSyncMetadata,
+  homeworkBusinessKey,
+  mergeAppData,
+  normalizeBusinessDate,
+  repairAppData,
+  stampLocalChanges,
+} from '../domain';
 import * as db from '../db';
 import * as storage from '../storage';
 
@@ -65,30 +76,44 @@ function initUI(): UIState {
 function consumes(status: AttendanceStatus) { return status === '出勤'; }
 
 function resolveFIFOCard(cards: CourseCard[], studentId: ID, courseId: ID, preferredId: ID | null) {
+  if (preferredId) {
+    const preferred = cards.find((c) =>
+      c.id === preferredId && c.studentId === studentId && c.courseId === courseId
+    );
+    if (preferred) {
+      return {
+        card: preferred,
+        isOverspent: preferred.purchasedClasses <= preferred.usedClasses,
+      };
+    }
+  }
+
   // First, try cards with remaining classes
   const eligible = sortCourseCardsFIFO(
     cards.filter((c) => c.studentId === studentId && c.courseId === courseId && c.purchasedClasses > c.usedClasses)
   );
-  if (preferredId) {
-    const found = eligible.find((c) => c.id === preferredId);
-    if (found) return { card: found, isOverspent: false };
-  }
   if (eligible[0]) return { card: eligible[0], isOverspent: false };
 
   // No remaining classes: fall back to the last card for this student+course (allow over-use / 欠课)
   const allCards = sortCourseCardsFIFO(
     cards.filter((c) => c.studentId === studentId && c.courseId === courseId)
   );
-  if (preferredId) {
-    const found = allCards.find((c) => c.id === preferredId);
-    if (found) return { card: found, isOverspent: true };
-  }
-  return allCards[0] ? { card: allCards[0], isOverspent: true } : null;
+  const lastCard = allCards[allCards.length - 1];
+  return lastCard ? { card: lastCard, isOverspent: true } : null;
 }
 
 const WS_KEY = 'wuyijiaschool:workspaceId';
 const WS_NAME_KEY = 'wuyijiaschool:workspaceName';
 const LOCAL_WS_ID = 'local-offline';
+const CLIENT_ID_KEY = 'wuyijiaschool:syncClientId';
+
+function getSyncClientId(): string {
+  const stored = localStorage.getItem(CLIENT_ID_KEY);
+  if (stored) return stored;
+  const created = uid();
+  localStorage.setItem(CLIENT_ID_KEY, created);
+  return created;
+}
 
 function persistWorkspaceMeta(id: string, name: string) {
   localStorage.setItem(WS_KEY, id);
@@ -99,7 +124,12 @@ function isUsableData(data: AppData | null): data is AppData {
   return !!(
     data &&
     data.version === 1 &&
-    Array.isArray(data.classes)
+    Array.isArray(data.courses) &&
+    Array.isArray(data.classes) &&
+    Array.isArray(data.students) &&
+    Array.isArray(data.courseCards) &&
+    Array.isArray(data.attendanceRecords) &&
+    Array.isArray(data.homeworkRecords)
   );
 }
 
@@ -112,6 +142,14 @@ async function loadLocalCopy(workspaceId: ID, allowLegacy = false): Promise<AppD
   // One-time migration from the old unscoped local cache.
   const legacy = await storage.loadLegacyAppState<AppData>().catch(() => null);
   return isUsableData(legacy) ? legacy : null;
+}
+
+function prepareLoadedData(data: AppData, clientId: string): AppData {
+  const repaired = repairAppData(data, clientId);
+  if (repaired.summary.removedAttendanceRecords > 0 || repaired.summary.removedHomeworkRecords > 0) {
+    console.warn('[AppContext] 已自动清理重复记录', repaired.summary);
+  }
+  return repaired.data;
 }
 
 // ============================================================
@@ -206,6 +244,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const syncReady = useRef(false);
   const lastSyncedData = useRef<AppData | null>(null);
   const syncPromise = useRef<Promise<boolean> | null>(null);
+  const syncClientId = useRef(getSyncClientId());
 
   const state: AppState = { ...ui, offline, data, workspaceId, workspaceName, workspaces };
 
@@ -220,66 +259,92 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return () => clearTimeout(t);
   }, [state.flash]);
 
-  const applyRemoteWorkspace = useCallback((remote: Workspace): boolean => {
-    if (workspaceIdRef.current !== remote.id) return false;
-
-    const local = dataRef.current;
-    const localUpdatedAt = local.updatedAt || '';
-    const remoteUpdatedAt = remote.data.updatedAt || '';
-    if (localUpdatedAt > remoteUpdatedAt) return false;
-
-    if (localUpdatedAt !== remoteUpdatedAt) {
-      dataRef.current = remote.data;
-      lastSyncedData.current = remote.data;
-      setData(remote.data);
-      storage.saveAppState(remote.id, remote.data).catch(() => {});
-    }
-
-    workspaceNameRef.current = remote.name;
-    setWorkspaceName(remote.name);
-    localStorage.setItem(WS_NAME_KEY, remote.name);
-    setWorkspaces(prev => {
-      if (!prev.some(ws => ws.id === remote.id)) return [...prev, remote];
-      return prev.map(ws => ws.id === remote.id ? remote : ws);
-    });
-    return true;
-  }, []);
-
   const syncNow = useCallback(async (): Promise<boolean> => {
     if (syncPromise.current) return syncPromise.current;
 
     const task = (async () => {
       const id = workspaceIdRef.current;
       if (!id || id === LOCAL_WS_ID) return false;
+      const clientId = syncClientId.current;
 
       try {
-        const remote = await db.getWorkspace(id);
-        if (!remote) throw new Error('云端找不到当前数据版本');
-        if (workspaceIdRef.current !== id) return false;
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const remote = await db.getWorkspace(id);
+          if (!remote) throw new Error('云端找不到当前数据版本');
+          if (workspaceIdRef.current !== id) return false;
 
-        const localUpdatedAt = dataRef.current.updatedAt || '';
-        const remoteUpdatedAt = remote.data.updatedAt || '';
+          const localSnapshot = dataRef.current;
+          const remoteHadSync = hasSyncMetadata(remote.data);
+          const localHadSync = hasSyncMetadata(localSnapshot);
+          const local = prepareLoadedData(localSnapshot, clientId);
+          const remoteData = prepareLoadedData(remote.data, clientId);
 
-        // Do not let a stale local snapshot overwrite another device's edits.
-        if (remoteUpdatedAt > localUpdatedAt) {
-          applyRemoteWorkspace(remote);
-        } else if (localUpdatedAt > remoteUpdatedAt) {
-          const snapshot = dataRef.current;
-          const name = workspaceNameRef.current;
-          await db.saveWorkspace(id, name, snapshot);
-          if (dataRef.current === snapshot) {
-            lastSyncedData.current = snapshot;
+          // Before both devices have per-record metadata, the newer complete
+          // snapshot is the safe migration base. After that, changes merge by
+          // record ID and deletions use tombstones.
+          let merged: AppData;
+          if (!remoteHadSync) {
+            // One-time rollout of sync metadata. Prefer an already upgraded
+            // local copy, otherwise use the newer complete snapshot.
+            merged = localHadSync || local.updatedAt >= remote.data.updatedAt ? local : remoteData;
+          } else if (!localHadSync) {
+            // Cloud metadata is already established. An unprepared legacy
+            // local copy must not resurrect records the cloud has removed.
+            merged = remoteData;
+          } else {
+            merged = mergeAppData(local, remoteData);
           }
-          setWorkspaces(prev => prev.map(ws =>
-            ws.id === id ? { ...ws, name, data: snapshot } : ws
-          ));
-        } else {
-          lastSyncedData.current = dataRef.current;
-          setWorkspaces(prev => prev.map(ws => ws.id === id ? { ...ws, name: remote.name, data: remote.data } : ws));
+          const normalized = ensureSyncMetadata(merged);
+          let syncedWorkspace = remote;
+
+          if (!appDataEqual(normalized, remote.data)) {
+            try {
+              syncedWorkspace = await db.saveWorkspace(
+                id,
+                workspaceNameRef.current,
+                normalized,
+                remote.createdAt,
+              );
+            } catch (error) {
+              if (error instanceof db.WorkspaceConflictError) {
+                // Another phone wrote between our read and conditional write.
+                // Re-read and merge again instead of overwriting its changes.
+                continue;
+              }
+              throw error;
+            }
+          }
+
+          if (dataRef.current === localSnapshot) {
+            if (!hasSyncMetadata(localSnapshot) || !appDataEqual(normalized, localSnapshot)) {
+              dataRef.current = normalized;
+              lastSyncedData.current = normalized;
+              setData(normalized);
+              storage.saveAppState(id, normalized).catch(() => {});
+            } else {
+              lastSyncedData.current = localSnapshot;
+            }
+          } else {
+            // A local edit happened while the request was in flight. Keep it;
+            // its save timer will run another guarded merge.
+            lastSyncedData.current = normalized;
+          }
+
+          workspaceNameRef.current = syncedWorkspace.name;
+          setWorkspaceName(syncedWorkspace.name);
+          localStorage.setItem(WS_NAME_KEY, syncedWorkspace.name);
+          setWorkspaces(prev => {
+            const nextWorkspace = { ...syncedWorkspace, data: normalized };
+            if (!prev.some(ws => ws.id === id)) return [...prev, nextWorkspace];
+            return prev.map(ws => ws.id === id ? nextWorkspace : ws);
+          });
+
+          setOfflineMode(false);
+          return true;
         }
 
-        setOfflineMode(false);
-        return true;
+        setOfflineMode(true);
+        return false;
       } catch {
         setOfflineMode(true);
         return false;
@@ -292,7 +357,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     } finally {
       if (syncPromise.current === task) syncPromise.current = null;
     }
-  }, [applyRemoteWorkspace, setOfflineMode]);
+  }, [setOfflineMode]);
 
   // ---- Init ----
   useEffect(() => {
@@ -318,35 +383,34 @@ export function AppProvider({ children }: { children: ReactNode }) {
             && localData.updatedAt && targetWs.data.updatedAt
             && localData.updatedAt > targetWs.data.updatedAt
           );
+          const chosenData = prepareLoadedData(localNewer ? localData! : targetWs.data, syncClientId.current);
+          const listWithPreparedTarget = list.map(ws =>
+            ws.id === targetWs!.id ? { ...ws, data: prepareLoadedData(ws.data, syncClientId.current) } : ws
+          );
 
           if (localNewer) {
-            console.warn('[AppContext] 本地数据比云端新，使用本地数据并同步到云端');
+            console.warn('[AppContext] 本地数据比云端新，稍后通过版本校验同步');
             workspaceIdRef.current = targetWs.id;
             workspaceNameRef.current = targetWs.name;
-            dataRef.current = localData;
-            setWorkspaces(list);
+            dataRef.current = chosenData;
+            setWorkspaces(listWithPreparedTarget);
             setWorkspaceId(targetWs.id);
             setWorkspaceName(targetWs.name);
-            setData(localData);
+            setData(chosenData);
             persistWorkspaceMeta(targetWs.id, targetWs.name);
-            storage.saveAppState(targetWs.id, localData).catch(() => {});
-            try {
-              await db.saveWorkspace(targetWs.id, targetWs.name, localData);
-              lastSyncedData.current = localData;
-            } catch {
-              setOfflineMode(true);
-            }
+            storage.saveAppState(targetWs.id, chosenData).catch(() => {});
+            lastSyncedData.current = targetWs.data;
           } else {
             workspaceIdRef.current = targetWs.id;
             workspaceNameRef.current = targetWs.name;
-            dataRef.current = targetWs.data;
-            setWorkspaces(list);
+            dataRef.current = chosenData;
+            setWorkspaces(listWithPreparedTarget);
             setWorkspaceId(targetWs.id);
             setWorkspaceName(targetWs.name);
-            setData(targetWs.data);
+            setData(chosenData);
             persistWorkspaceMeta(targetWs.id, targetWs.name);
-            lastSyncedData.current = targetWs.data;
-            storage.saveAppState(targetWs.id, targetWs.data).catch(() => {});
+            lastSyncedData.current = chosenData;
+            storage.saveAppState(targetWs.id, chosenData).catch(() => {});
           }
         } else if (targetWs) {
           // Workspace exists but data is corrupted — skip it and fall back to empty
@@ -365,13 +429,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
           if (isUsableData(localData) && savedId) {
             // The cloud workspace is gone but this device still has a usable copy
             console.warn('[AppContext] 云端无此工作区，已从本地备份恢复（本地模式）');
+            const preparedLocal = prepareLoadedData(localData, syncClientId.current);
             workspaceIdRef.current = savedId;
             workspaceNameRef.current = savedName || '本地数据';
-            dataRef.current = localData;
+            dataRef.current = preparedLocal;
             setWorkspaces([]);
             setWorkspaceId(savedId);
             setWorkspaceName(savedName || '本地数据');
-            setData(localData);
+            setData(preparedLocal);
             lastSyncedData.current = null;
             setOfflineMode(true);
           } else {
@@ -391,13 +456,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const localData = savedId ? await loadLocalCopy(savedId, true) : null;
         if (isUsableData(localData) && savedId) {
           console.warn('[AppContext] Supabase 不可用，已进入离线模式并使用本地备份');
+          const preparedLocal = prepareLoadedData(localData, syncClientId.current);
           workspaceIdRef.current = savedId;
           workspaceNameRef.current = savedName || '本地数据（离线）';
-          dataRef.current = localData;
+          dataRef.current = preparedLocal;
           setWorkspaces([]);
           setWorkspaceId(savedId && savedId !== LOCAL_WS_ID ? savedId : LOCAL_WS_ID);
           setWorkspaceName(savedName || '本地数据（离线）');
-          setData(localData);
+          setData(preparedLocal);
           lastSyncedData.current = null;
           setOfflineMode(true);
         } else {
@@ -463,7 +529,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   // ---- Utility ----
   const updateData = useCallback((updater: (prev: AppData) => AppData) => {
-    setData(prev => ({ ...updater(prev), updatedAt: new Date().toISOString() }));
+    const now = new Date().toISOString();
+    setData(prev => stampLocalChanges(
+      prev,
+      updater(prev),
+      syncClientId.current,
+      now,
+    ));
   }, []);
 
   // ---- Workspace Management ----
@@ -554,23 +626,35 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const trimmed = name.trim();
     if (!trimmed) { flash('error', '名称不能为空'); return; }
     try {
-        if (id === workspaceId) {
-          await db.saveWorkspace(id, trimmed, data);
-          workspaceNameRef.current = trimmed;
-          setWorkspaceName(trimmed);
-          localStorage.setItem(WS_NAME_KEY, trimmed);
-          setOfflineMode(false);
-        } else {
-        const ws = workspaces.find(w => w.id === id);
-        if (!ws) return;
-        await db.saveWorkspace(id, trimmed, ws.data);
+      if (id === workspaceId) {
+        await syncNow();
       }
-      setWorkspaces(prev => prev.map(w => w.id === id ? { ...w, name: trimmed } : w));
+
+      let saved: Workspace | null = null;
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const remote = await db.getWorkspace(id);
+        if (!remote) throw new Error('云端找不到数据版本');
+        try {
+          saved = await db.saveWorkspace(id, trimmed, remote.data, remote.createdAt);
+          break;
+        } catch (error) {
+          if (!(error instanceof db.WorkspaceConflictError)) throw error;
+        }
+      }
+      if (!saved) throw new Error('数据版本正在同步，请重试');
+
+      if (id === workspaceId) {
+        workspaceNameRef.current = trimmed;
+        setWorkspaceName(trimmed);
+        localStorage.setItem(WS_NAME_KEY, trimmed);
+        setOfflineMode(false);
+      }
+      setWorkspaces(prev => prev.map(w => w.id === id ? saved! : w));
       flash('success', `已重命名为「${trimmed}」`);
     } catch {
       flash('error', '重命名失败，请重试');
     }
-  }, [workspaces, workspaceId, data, flash, setOfflineMode]);
+  }, [workspaceId, flash, setOfflineMode, syncNow]);
 
   // ---- CRUD: Course (sync) ----
   const createCourse = useCallback((name: string) => {
@@ -582,27 +666,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [flash, updateData]);
 
   const deleteCourse = useCallback((id: ID) => {
-    setData(prev => {
+    updateData(prev => {
       const hasRefs = prev.classes.some(c => c.courseId === id)
         || prev.courseCards.some(c => c.courseId === id)
         || prev.attendanceRecords.some(r => r.courseId === id)
         || prev.homeworkRecords.some(r => r.courseId === id);
       if (hasRefs) { flash('error', '课程已被使用，不能直接删除'); return prev; }
       flash('success', '已删除课程');
-      return { ...prev, courses: prev.courses.filter(c => c.id !== id), updatedAt: new Date().toISOString() };
+      return { ...prev, courses: prev.courses.filter(c => c.id !== id) };
     });
-  }, [flash]);
+  }, [flash, updateData]);
 
   const updateCourse = useCallback((id: ID, name: string) => {
     const trimmed = name.trim();
     if (!trimmed) { flash('error', '课程名称不能为空'); return; }
-    setData(prev => ({
+    updateData(prev => ({
       ...prev,
       courses: prev.courses.map(c => c.id === id ? { ...c, name: trimmed } : c),
-      updatedAt: new Date().toISOString(),
     }));
     flash('success', '课程名称已更新');
-  }, [flash]);
+  }, [flash, updateData]);
 
   // ---- CRUD: Class (sync) ----
   const createClass = useCallback((name: string, existingCourseId: string, newCourseName: string) => {
@@ -669,7 +752,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
 
       uiDispatch({ type: 'SET_CLASS_ID', id: '' });
-      return {
+      return repairAppData({
         ...prev,
         classes: rest,
         students: updatedStudents.filter(s => s.classIds.length > 0),
@@ -678,7 +761,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         ),
         attendanceRecords: prev.attendanceRecords.filter(r => r.classId !== classId && !orphanIds.includes(r.studentId)),
         homeworkRecords: prev.homeworkRecords.filter(r => r.classId !== classId && !orphanIds.includes(r.studentId)),
-      };
+      }, syncClientId.current).data;
     });
     flash('success', '已删除班级');
   }, [flash, updateData]);
@@ -776,7 +859,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const survivingId = other.id;
         const mergedId = studentId;
         flash('success', `已与 ${trimmed} 合并`);
-        return {
+        return repairAppData({
           ...prev,
           students: prev.students
             .filter(s => s.id !== mergedId)
@@ -790,7 +873,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           courseCards: prev.courseCards.map(cc => cc.studentId === mergedId ? { ...cc, studentId: survivingId } : cc),
           attendanceRecords: prev.attendanceRecords.map(r => r.studentId === mergedId ? { ...r, studentId: survivingId } : r),
           homeworkRecords: prev.homeworkRecords.map(r => r.studentId === mergedId ? { ...r, studentId: survivingId } : r),
-        };
+        }, syncClientId.current).data;
       }
       flash('success', '已更新学员');
       return {
@@ -821,8 +904,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // ---- CRUD: Attendance (sync) ----
   const saveAttendance = useCallback((payload: AttendancePayload & { selectedCourseCardId?: ID | null }) => {
     updateData(prev => {
-      const { id, studentId, classId, courseId, date, status, note, selectedCourseCardId } = payload;
-      const existing = prev.attendanceRecords.find(r => r.id === id);
+      const { id, studentId, classId, courseId, status, note, selectedCourseCardId } = payload;
+      const date = normalizeBusinessDate(payload.date);
+      const key = attendanceBusinessKey({ studentId, classId, date });
+      const existingById = prev.attendanceRecords.find(r => r.id === id);
+      const existingByBusinessKey = prev.attendanceRecords.find(r =>
+        attendanceBusinessKey(r) === key
+      );
+      const existing = existingById ?? existingByBusinessKey ?? null;
+      const recordId = existing?.id ?? id;
 
       let courseCards = prev.courseCards.map(c => ({ ...c }));
       if (existing?.courseCardId && consumes(existing.status)) {
@@ -830,9 +920,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (old && old.usedClasses > 0) old.usedClasses -= 1;
       }
 
-      let resolvedId: ID | null = selectedCourseCardId ?? (payload as any).courseCardId ?? null;
+      let resolvedId: ID | null = null;
       if (consumes(status)) {
-        const result = resolveFIFOCard(courseCards, studentId, courseId, resolvedId);
+        const preferredId = selectedCourseCardId ?? payload.courseCardId ?? null;
+        const result = resolveFIFOCard(courseCards, studentId, courseId, preferredId);
         if (!result) { flash('error', '该学员没有购课记录，请先购买课时卡'); return prev; }
         result.card.usedClasses += 1;
         resolvedId = result.card.id;
@@ -842,7 +933,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
 
       const record: AttendanceRecord = {
-        id, studentId, classId, courseId, date, status,
+        id: recordId, studentId, classId, courseId, date, status,
         courseCardId: resolvedId, note: note.trim(),
         createdAt: existing?.createdAt ?? new Date().toISOString(),
       };
@@ -852,7 +943,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         ...prev,
         courseCards,
         attendanceRecords: existing
-          ? prev.attendanceRecords.map(r => r.id === id ? record : r)
+          ? prev.attendanceRecords.map(r => r.id === recordId ? record : r)
           : [...prev.attendanceRecords, record],
       };
     });
@@ -875,14 +966,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // ---- CRUD: Homework (sync) ----
   const saveHomework = useCallback((payload: HomeworkPayload) => {
     updateData(prev => {
-      const { id, studentId, classId, courseId, date, status, content } = payload;
-      const existing = prev.homeworkRecords.find(r => r.id === id) ?? null;
-      const record = { id, studentId, classId, courseId, date, status, content: content.trim(), createdAt: existing?.createdAt ?? new Date().toISOString() };
+      const { id, studentId, classId, courseId, status, content } = payload;
+      const date = normalizeBusinessDate(payload.date);
+      const key = homeworkBusinessKey({ studentId, classId, date });
+      const existingById = prev.homeworkRecords.find(r => r.id === id);
+      const existingByBusinessKey = prev.homeworkRecords.find(r =>
+        homeworkBusinessKey(r) === key
+      );
+      const existing = existingById ?? existingByBusinessKey ?? null;
+      const recordId = existing?.id ?? id;
+      const record = { id: recordId, studentId, classId, courseId, date, status, content: content.trim(), createdAt: existing?.createdAt ?? new Date().toISOString() };
       flash('success', '已保存作业');
       return {
         ...prev,
         homeworkRecords: existing
-          ? prev.homeworkRecords.map(r => r.id === id ? record : r)
+          ? prev.homeworkRecords.map(r => r.id === recordId ? record : r)
           : [...prev.homeworkRecords, record],
       };
     });
@@ -898,6 +996,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // ---- Batch (sync) ----
   const markAllAttendance = useCallback((classId: ID, date: string) => {
     updateData(prev => {
+      const businessDate = normalizeBusinessDate(date);
       const cls = prev.classes.find(c => c.id === classId);
       if (!cls) { flash('error', '班级不存在'); return prev; }
       let cards = prev.courseCards.map(c => ({ ...c }));
@@ -906,12 +1005,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       let overspentCount = 0;
       for (const sid of cls.studentIds) {
-        if (prev.attendanceRecords.some(r => r.studentId === sid && r.classId === classId && r.date === date)) continue;
+        if (prev.attendanceRecords.some(r =>
+          r.studentId === sid
+          && r.classId === classId
+          && normalizeBusinessDate(r.date) === businessDate
+        )) continue;
         const result = resolveFIFOCard(cards, sid, cls.courseId, null);
         if (!result) { hasError = true; continue; }
         result.card.usedClasses += 1;
         if (result.isOverspent) overspentCount++;
-        newRecords.push({ id: uid(), studentId: sid, classId, courseId: cls.courseId, date, status: '出勤', courseCardId: result.card.id, note: '', createdAt: new Date().toISOString() });
+        newRecords.push({ id: uid(), studentId: sid, classId, courseId: cls.courseId, date: businessDate, status: '出勤', courseCardId: result.card.id, note: '', createdAt: new Date().toISOString() });
       }
 
       if (newRecords.length === 0) {
@@ -930,12 +1033,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const markAllHomework = useCallback((classId: ID, date: string) => {
     updateData(prev => {
+      const businessDate = normalizeBusinessDate(date);
       const cls = prev.classes.find(c => c.id === classId);
       if (!cls) { flash('error', '班级不存在'); return prev; }
       let newRecords: HomeworkRecord[] = [];
       for (const sid of cls.studentIds) {
-        if (prev.homeworkRecords.some(r => r.studentId === sid && r.classId === classId && r.date === date)) continue;
-        newRecords.push({ id: uid(), studentId: sid, classId, courseId: cls.courseId, date, status: '已提交', content: '', createdAt: new Date().toISOString() });
+        if (prev.homeworkRecords.some(r =>
+          r.studentId === sid
+          && r.classId === classId
+          && normalizeBusinessDate(r.date) === businessDate
+        )) continue;
+        newRecords.push({ id: uid(), studentId: sid, classId, courseId: cls.courseId, date: businessDate, status: '已提交', content: '', createdAt: new Date().toISOString() });
       }
       if (newRecords.length === 0) { flash('info', '所有学员已有作业记录'); return prev; }
       flash('success', `已标记 ${newRecords.length} 名学员作业已提交`);
@@ -954,8 +1062,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const text = await file.text();
       const parsed = JSON.parse(text) as BackupFile;
       if (parsed.app !== 'wuyijiaschool-pwa') throw new Error('备份文件不是舞艺嘉 PWA 数据');
-      if (!parsed.data || parsed.data.version !== 1) throw new Error('备份文件版本不正确');
-      setData({ ...parsed.data, updatedAt: new Date().toISOString() });
+      if (!isUsableData(parsed.data)) throw new Error('备份文件版本不正确或内容不完整');
+      const now = new Date().toISOString();
+      const imported = repairAppData(
+        { ...parsed.data, sync: undefined, updatedAt: now },
+        syncClientId.current,
+        now,
+      ).data;
+      setData(prev => stampLocalChanges(
+        prev,
+        { ...imported, sync: undefined },
+        syncClientId.current,
+        now,
+        true,
+      ));
       flash('success', '已导入备份');
     } catch (e) {
       flash('error', e instanceof Error ? e.message : '导入失败');

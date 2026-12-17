@@ -126,7 +126,7 @@ export default function Settings() {
                 </strong>
               </div>
               <div className="row" style={{ marginTop: 4 }}>
-                <span className="muted" style={{ fontSize: 12 }}>创建于 {formatDate(ws.createdAt)}</span>
+                <span className="muted" style={{ fontSize: 12 }}>最近保存 {formatDate(ws.createdAt)}</span>
               </div>
               <div className="row" style={{ marginTop: 4 }}>
                 <span style={{ fontSize: 12 }}>
@@ -477,7 +477,9 @@ function CourseCard({ course, editing }: { course: Course; editing: boolean }) {
           ) : null}
           <button className="ghost danger" style={{ fontSize: 12, padding: '4px 10px' }}
             disabled={!canDelete}
-            onClick={() => deleteCourse(course.id)}
+            onClick={() => {
+              if (window.confirm(`确认删除课程“${course.name}”吗？`)) deleteCourse(course.id);
+            }}
             title={!canDelete ? '课程已被班级或课时卡引用，无法删除' : ''}
           >删除</button>
         </div>

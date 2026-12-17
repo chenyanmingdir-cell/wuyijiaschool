@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useAppContext } from '../context/AppContext';
 import type { AttendanceStatus, AttendanceRecord, HomeworkRecord, HomeworkStatus, ID, SchoolClass, Student } from '../types';
 import { formatDate, formatMonth, isoDateOnly, sortCourseCardsFIFO, startOfMonth, addMonths, totalRemainingForCourse, uid, weekdayLabel } from '../utils';
@@ -243,12 +243,13 @@ function ClassDetailScreen({ classId, push }: { classId: ID; push(s: Screen): vo
   const { data } = state;
   const cls = data.classes.find((c) => c.id === classId);
   const courses = data.courses;
+
+  const [editName, setEditName] = useState(cls?.name ?? '');
+  const [editingClass, setEditingClass] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   if (!cls) return <Empty text="班级不存在。" />;
 
   const course = courses.find((c) => c.id === cls.courseId);
-
-  const [editName, setEditName] = useState(cls.name);
-  const [editingClass, setEditingClass] = useState(false);
 
   const classStudents = cls.studentIds
     .map((sid) => data.students.find((s) => s.id === sid))
@@ -297,7 +298,7 @@ function ClassDetailScreen({ classId, push }: { classId: ID; push(s: Screen): vo
             </div>
             <div className="actions-row">
               <button className="primary" onClick={() => { updateClass(cls.id, editName, cls.courseId); setEditingClass(false); }}>保存</button>
-              <button className="ghost danger" onClick={() => deleteClass(cls.id)}>删除班级</button>
+              <button className="ghost danger" onClick={() => setConfirmDelete(true)}>删除班级</button>
             </div>
           </>
         ) : null}
@@ -334,6 +335,30 @@ function ClassDetailScreen({ classId, push }: { classId: ID; push(s: Screen): vo
           })}
         </div>
       </article>
+      {confirmDelete ? (
+        <div className="sheet-backdrop" onClick={() => setConfirmDelete(false)}>
+          <div className="sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-head">
+              <button className="ghost" onClick={() => setConfirmDelete(false)}>取消</button>
+              <strong>确认删除班级</strong>
+              <div />
+            </div>
+            <p style={{ textAlign: 'center', color: 'var(--muted)', lineHeight: 1.7 }}>
+              删除“{cls.name}”会同时清除该班级的考勤和作业，且无法撤销。确定继续吗？
+            </p>
+            <button
+              className="primary full"
+              style={{ background: 'var(--danger)' }}
+              onClick={() => {
+                setConfirmDelete(false);
+                deleteClass(cls.id);
+              }}
+            >
+              确认删除
+            </button>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -346,13 +371,13 @@ function AddStudentScreen({ classId, pop }: { classId: ID; pop(): void }) {
   const { state, createStudent, attachStudent } = useAppContext();
   const { data } = state;
   const cls = data.classes.find((c) => c.id === classId);
-  if (!cls) return <Empty text="班级不存在。" />;
 
   const [newStuName, setNewStuName] = useState('');
   const [newStuPhone, setNewStuPhone] = useState('');
   const [newStuNote, setNewStuNote] = useState('');
   const [purchaseCnt, setPurchaseCnt] = useState('24');
   const [existStuId, setExistStuId] = useState('');
+  if (!cls) return <Empty text="班级不存在。" />;
 
   const otherStudents = data.students.filter((s) => !cls.studentIds.includes(s.id));
 
@@ -400,13 +425,17 @@ function StudentDetailScreen({ classId: _classId, studentId, push }: { classId?:
   const { state, openStudentCalendar, deleteCard, updateStudent } = useAppContext();
   const { data } = state;
   const student = data.students.find((s) => s.id === studentId);
+  const [showEdit, setShowEdit] = useState(false);
+  const [edName, setEdName] = useState(student?.name ?? '');
+  const [edPhone, setEdPhone] = useState(student?.phone ?? '');
+  const [edNote, setEdNote] = useState(student?.note ?? '');
   if (!student) return <Empty text="学员不存在。" />;
 
   // All course cards for this student, grouped by course
   const allCards = data.courseCards.filter((cc) => cc.studentId === studentId);
   const totalPurchased = allCards.reduce((a, b) => a + b.purchasedClasses, 0);
   const totalUsed = allCards.reduce((a, b) => a + b.usedClasses, 0);
-  const totalRemaining = Math.max(totalPurchased - totalUsed, 0);
+  const totalRemaining = totalPurchased - totalUsed;
 
   // Per-course grouping
   const courseGroups: { courseId: ID; courseName: string; classIds: ID[]; cards: typeof allCards }[] = [];
@@ -455,11 +484,6 @@ function StudentDetailScreen({ classId: _classId, studentId, push }: { classId?:
     .map((cid) => data.classes.find((c) => c.id === cid))
     .filter((c): c is NonNullable<typeof c> => Boolean(c));
 
-  const [showEdit, setShowEdit] = useState(false);
-  const [edName, setEdName] = useState(student.name);
-  const [edPhone, setEdPhone] = useState(student.phone);
-  const [edNote, setEdNote] = useState(student.note);
-
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
       {/* Student info */}
@@ -492,7 +516,7 @@ function StudentDetailScreen({ classId: _classId, studentId, push }: { classId?:
         const hw = hwByCourse[group.courseId] ?? { done: 0, undone: 0 };
         const groupPurch = group.cards.reduce((a, b) => a + b.purchasedClasses, 0);
         const groupUsed = group.cards.reduce((a, b) => a + b.usedClasses, 0);
-        const groupRemaining = Math.max(groupPurch - groupUsed, 0);
+        const groupRemaining = groupPurch - groupUsed;
 
         return (
           <article className="panel" key={group.courseId}>
@@ -526,7 +550,9 @@ function StudentDetailScreen({ classId: _classId, studentId, push }: { classId?:
                     </div>
                     {cc.usedClasses === 0 ? (
                       <button className="ghost danger" style={{ marginTop: 6, fontSize: 11, padding: '4px 10px' }}
-                        onClick={() => deleteCard(cc.id)}>删除</button>
+                        onClick={() => {
+                          if (window.confirm('确认删除这张尚未使用的购课记录吗？')) deleteCard(cc.id);
+                        }}>删除</button>
                     ) : null}
                   </div>
                 ))}
@@ -589,6 +615,7 @@ function PurchaseCardScreen({ classId: _classId, studentId, courseId, pop }: {
   const [amount, setAmount] = useState('24');
   const [purchasedAt, setPurchasedAt] = useState(isoDateOnly(new Date()));
   const [selCourseId, setSelectedCourseId] = useState(courseId ?? data.courses[0]?.id ?? '');
+  const submitted = useRef(false);
 
   const course = data.courses.find((c) => c.id === selCourseId);
 
@@ -620,9 +647,11 @@ function PurchaseCardScreen({ classId: _classId, studentId, courseId, pop }: {
 
       <div className="actions-row">
         <button className="primary" onClick={() => {
+          if (submitted.current) return;
+          submitted.current = true;
           purchaseCard(studentId, selCourseId, purchasedAt, Number(amount || 0));
           pop();
-        }} disabled={!amount || Number(amount) <= 0 || !selCourseId}>确认购买</button>
+        }} disabled={submitted.current || !amount || Number(amount) <= 0 || !selCourseId}>确认购买</button>
         <button className="ghost" onClick={pop}>取消</button>
       </div>
     </article>
@@ -637,7 +666,6 @@ export function StudentCalendarScreen({ studentId }: { studentId: ID }) {
   const { state } = useAppContext();
   const { data } = state;
   const student = data.students.find((s) => s.id === studentId);
-  if (!student) return <Empty text="学员不存在。" />;
 
   const [monthCursor, setMonthCursor] = useState(() => startOfMonth(new Date()));
   const [selectedDate, setSelectedDate] = useState(isoDateOnly(new Date()));
@@ -656,10 +684,11 @@ export function StudentCalendarScreen({ studentId }: { studentId: ID }) {
       if (r.studentId !== studentId) continue;
       const d = isoDateOnly(r.date);
       if (!map[d]) map[d] = { att: new Set(), hasHw: false };
-      map[d].hasHw = true;
+      map[d].hasHw = map[d].hasHw || r.status === '已提交';
     }
     return map;
   }, [data.attendanceRecords, data.homeworkRecords, studentId]);
+  if (!student) return <Empty text="学员不存在。" />;
 
   const buildMonthDays = (monthStart: Date): Date[] => {
     const firstWeekday = monthStart.getDay();
@@ -790,7 +819,12 @@ export function StudentCalendarScreen({ studentId }: { studentId: ID }) {
             <div className="panel-head" style={{ marginBottom: 8 }}>
               <h3 style={{ fontSize: 14, fontFamily: 'var(--font-body)', fontWeight: 600 }}>新增考勤</h3>
             </div>
-            <StudentCalendarQuickAdd studentId={studentId} date={selectedDate} studentClasses={studentClasses} />
+            <StudentCalendarQuickAdd
+              studentId={studentId}
+              date={selectedDate}
+              studentClasses={studentClasses}
+              existingRecords={dayRecords}
+            />
           </>
         ) : (
           <>
@@ -807,7 +841,12 @@ export function StudentCalendarScreen({ studentId }: { studentId: ID }) {
             <div className="panel-head" style={{ marginBottom: 8 }}>
               <h3 style={{ fontSize: 14, fontFamily: 'var(--font-body)', fontWeight: 600 }}>新增作业</h3>
             </div>
-            <StudentCalendarHomeworkQuickAdd studentId={studentId} date={selectedDate} studentClasses={studentClasses} />
+            <StudentCalendarHomeworkQuickAdd
+              studentId={studentId}
+              date={selectedDate}
+              studentClasses={studentClasses}
+              existingRecords={dayHwRecords}
+            />
           </>
         )}
       </article>
@@ -827,9 +866,10 @@ function StudentCalendarAttendanceEdit({ record, studentId, date }: { record: At
   const [cardId, setCardId] = useState(record.courseCardId ?? '');
   const [note, setNote] = useState(record.note);
 
-  const eligibleCards = sortCourseCardsFIFO(
-    data.courseCards.filter((cc) => cc.studentId === studentId && cc.courseId === record.courseId && cc.purchasedClasses > cc.usedClasses)
+  const courseCards = sortCourseCardsFIFO(
+    data.courseCards.filter((cc) => cc.studentId === studentId && cc.courseId === record.courseId)
   );
+  const selectedCardId = cardId || courseCards.find((cc) => cc.purchasedClasses > cc.usedClasses)?.id || courseCards[0]?.id || '';
 
   useEffect(() => {
     setStatus(record.status);
@@ -850,14 +890,18 @@ function StudentCalendarAttendanceEdit({ record, studentId, date }: { record: At
           <span style={{ color: statusColor, fontWeight: 500, fontSize: 14 }}>状态：{record.status}</span>
           {record.courseCardId ? (
             <span style={{ fontSize: 12, color: 'var(--muted)' }}>
-              课程卡：{eligibleCards.find((cc) => cc.id === record.courseCardId)?.purchasedClasses ?? '?'}节
+              课程卡：{data.courseCards.find((cc) => cc.id === record.courseCardId)?.purchasedClasses ?? '?'}节
             </span>
           ) : null}
         </div>
         {record.note ? <p style={{ fontSize: 12, color: 'var(--muted)', margin: '4px 0' }}>备注：{record.note}</p> : null}
         <div className="actions-row" style={{ marginTop: 6 }}>
           <button className="ghost" style={{ fontSize: 12, padding: '4px 10px' }} onClick={() => setEditing(true)}>编辑考勤</button>
-          <button className="ghost danger" style={{ fontSize: 12, padding: '4px 10px' }} onClick={() => deleteAttendance(record.id)}>删除</button>
+          <button className="ghost danger" style={{ fontSize: 12, padding: '4px 10px' }} onClick={() => {
+            if (window.confirm('确认删除这条考勤吗？出勤记录会同时返还 1 节已用课时。')) {
+              deleteAttendance(record.id);
+            }
+          }}>删除</button>
         </div>
       </div>
     );
@@ -877,13 +921,21 @@ function StudentCalendarAttendanceEdit({ record, studentId, date }: { record: At
             <option value="请假">请假</option>
           </select>
         </label>
-        <label>
-          <span>课程卡</span>
-          <select value={cardId || eligibleCards[0]?.id || ''} onChange={(e) => setCardId(e.target.value)}>
-            <option value="">不关联</option>
-            {eligibleCards.map((cc) => <option key={cc.id} value={cc.id}>{formatDate(cc.purchasedAt)} 购{cc.purchasedClasses}节</option>)}
-          </select>
-        </label>
+        {status === '出勤' ? (
+          <label>
+            <span>扣除课时卡</span>
+            <select value={selectedCardId} onChange={(e) => setCardId(e.target.value)}>
+              {courseCards.map((cc) => {
+                const remaining = cc.purchasedClasses - cc.usedClasses;
+                return (
+                  <option key={cc.id} value={cc.id}>
+                    {formatDate(cc.purchasedAt)} 购{cc.purchasedClasses}节 · {remaining >= 0 ? `剩${remaining}` : `欠${Math.abs(remaining)}`}
+                  </option>
+                );
+              })}
+            </select>
+          </label>
+        ) : null}
         <label>
           <span>备注</span>
           <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="备注" />
@@ -891,7 +943,8 @@ function StudentCalendarAttendanceEdit({ record, studentId, date }: { record: At
       </div>
       <div className="actions-row">
         <button className="primary" onClick={() => {
-          saveAttendance({ id: record.id, studentId, classId: record.classId, courseId: record.courseId, date, status, courseCardId: cardId || null, note, selectedCourseCardId: cardId || null });
+          const chosenCardId = status === '出勤' ? selectedCardId || null : null;
+          saveAttendance({ id: record.id, studentId, classId: record.classId, courseId: record.courseId, date, status, courseCardId: chosenCardId, note, selectedCourseCardId: chosenCardId });
           setEditing(false);
         }}>保存</button>
         <button className="ghost" onClick={() => setEditing(false)}>取消</button>
@@ -901,7 +954,12 @@ function StudentCalendarAttendanceEdit({ record, studentId, date }: { record: At
 }
 
 // ---- Sub-component: quick add attendance on student calendar ----
-function StudentCalendarQuickAdd({ studentId, date, studentClasses }: { studentId: ID; date: string; studentClasses: SchoolClass[] }) {
+function StudentCalendarQuickAdd({ studentId, date, studentClasses, existingRecords }: {
+  studentId: ID;
+  date: string;
+  studentClasses: SchoolClass[];
+  existingRecords: AttendanceRecord[];
+}) {
   const { state, saveAttendance } = useAppContext();
   const { data } = state;
 
@@ -914,40 +972,70 @@ function StudentCalendarQuickAdd({ studentId, date, studentClasses }: { studentI
     return <p className="muted">该学员尚未加入任何班级。</p>;
   }
 
-  const selCourseId = studentClasses.find((c) => c.id === selClassId)?.courseId ?? '';
-  const eligibleCards = sortCourseCardsFIFO(
-    data.courseCards.filter((cc) => cc.studentId === studentId && cc.courseId === selCourseId && cc.purchasedClasses > cc.usedClasses)
+  const activeClassId = studentClasses.some((item) => item.id === selClassId)
+    ? selClassId
+    : studentClasses[0].id;
+  const selCourseId = studentClasses.find((c) => c.id === activeClassId)?.courseId ?? '';
+  const courseCards = sortCourseCardsFIFO(
+    data.courseCards.filter((cc) => cc.studentId === studentId && cc.courseId === selCourseId)
   );
+  const selectedCardId = cardId || courseCards.find((cc) => cc.purchasedClasses > cc.usedClasses)?.id || courseCards[0]?.id || '';
+  const existing = existingRecords.find((record) => record.classId === activeClassId) ?? null;
 
   return (
     <div className="form-grid">
       <label>
         <span>班级</span>
-        <select value={selClassId || studentClasses[0]?.id || ''} onChange={(e) => { setSelClassId(e.target.value); setCardId(''); }}>
+        <select value={activeClassId} onChange={(e) => { setSelClassId(e.target.value); setCardId(''); }}>
           {studentClasses.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
         </select>
       </label>
-      <label>
-        <span>考勤状态</span>
-        <select value={status} onChange={(e) => setStatus(e.target.value as AttendanceStatus)}>
-          <option value="出勤">出勤</option>
-          <option value="请假">请假</option>
-        </select>
-      </label>
-      <label>
-        <span>课程卡</span>
-        <select value={cardId || eligibleCards[0]?.id || ''} onChange={(e) => setCardId(e.target.value)}>
-          <option value="">不关联</option>
-          {eligibleCards.map((cc) => <option key={cc.id} value={cc.id}>{formatDate(cc.purchasedAt)} 购{cc.purchasedClasses}节</option>)}
-        </select>
-      </label>
-      <label>
-        <span>备注</span>
-        <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="备注" />
-      </label>
-      <button className="primary" onClick={() => saveAttendance({
-        id: uid(), studentId, classId: selClassId, courseId: selCourseId, date, status, courseCardId: cardId || null, note, selectedCourseCardId: cardId || null,
-      })}>新增考勤</button>
+      {existing ? (
+        <p className="muted" style={{ gridColumn: '1 / -1', margin: '4px 0' }}>
+          该班级当天已有“{existing.status}”记录，请直接编辑上面的记录，避免重复扣课。
+        </p>
+      ) : (
+        <>
+          <label>
+            <span>考勤状态</span>
+            <select value={status} onChange={(e) => setStatus(e.target.value as AttendanceStatus)}>
+              <option value="出勤">出勤</option>
+              <option value="请假">请假</option>
+            </select>
+          </label>
+          {status === '出勤' ? (
+            <label>
+              <span>扣除课时卡</span>
+              <select value={selectedCardId} onChange={(e) => setCardId(e.target.value)}>
+                {courseCards.length === 0 ? <option value="">暂无课时卡</option> : null}
+                {courseCards.map((cc) => {
+                  const remaining = cc.purchasedClasses - cc.usedClasses;
+                  return (
+                    <option key={cc.id} value={cc.id}>
+                      {formatDate(cc.purchasedAt)} 购{cc.purchasedClasses}节 · {remaining >= 0 ? `剩${remaining}` : `欠${Math.abs(remaining)}`}
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
+          ) : null}
+          <label>
+            <span>备注</span>
+            <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="备注" />
+          </label>
+          <button className="primary" disabled={status === '出勤' && !selectedCardId} onClick={() => saveAttendance({
+            id: uid(),
+            studentId,
+            classId: activeClassId,
+            courseId: selCourseId,
+            date,
+            status,
+            courseCardId: status === '出勤' ? selectedCardId || null : null,
+            note,
+            selectedCourseCardId: status === '出勤' ? selectedCardId || null : null,
+          })}>新增考勤</button>
+        </>
+      )}
     </div>
   );
 }
@@ -983,7 +1071,9 @@ function StudentCalendarHomeworkEdit({ record, studentId, date }: { record: Home
         {record.content ? <p style={{ fontSize: 12, color: 'var(--muted)', margin: '4px 0' }}>内容：{record.content}</p> : null}
         <div className="actions-row" style={{ marginTop: 6 }}>
           <button className="ghost" style={{ fontSize: 12, padding: '4px 10px' }} onClick={() => setEditing(true)}>编辑作业</button>
-          <button className="ghost danger" style={{ fontSize: 12, padding: '4px 10px' }} onClick={() => deleteHomework(record.id)}>删除</button>
+          <button className="ghost danger" style={{ fontSize: 12, padding: '4px 10px' }} onClick={() => {
+            if (window.confirm('确认删除这条作业记录吗？')) deleteHomework(record.id);
+          }}>删除</button>
         </div>
       </div>
     );
@@ -1020,7 +1110,12 @@ function StudentCalendarHomeworkEdit({ record, studentId, date }: { record: Home
 }
 
 // ---- Sub-component: quick add homework on student calendar ----
-function StudentCalendarHomeworkQuickAdd({ studentId, date, studentClasses }: { studentId: ID; date: string; studentClasses: SchoolClass[] }) {
+function StudentCalendarHomeworkQuickAdd({ studentId, date, studentClasses, existingRecords }: {
+  studentId: ID;
+  date: string;
+  studentClasses: SchoolClass[];
+  existingRecords: HomeworkRecord[];
+}) {
   const { state, saveHomework } = useAppContext();
   const { data } = state;
 
@@ -1032,30 +1127,42 @@ function StudentCalendarHomeworkQuickAdd({ studentId, date, studentClasses }: { 
     return <p className="muted">该学员尚未加入任何班级。</p>;
   }
 
-  const selCourseId = studentClasses.find((c) => c.id === selClassId)?.courseId ?? '';
+  const activeClassId = studentClasses.some((item) => item.id === selClassId)
+    ? selClassId
+    : studentClasses[0].id;
+  const selCourseId = studentClasses.find((c) => c.id === activeClassId)?.courseId ?? '';
+  const existing = existingRecords.find((record) => record.classId === activeClassId) ?? null;
 
   return (
     <div className="form-grid">
       <label>
         <span>班级</span>
-        <select value={selClassId || studentClasses[0]?.id || ''} onChange={(e) => setSelClassId(e.target.value)}>
+        <select value={activeClassId} onChange={(e) => setSelClassId(e.target.value)}>
           {studentClasses.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
         </select>
       </label>
-      <label>
-        <span>作业状态</span>
-        <select value={status} onChange={(e) => setStatus(e.target.value as HomeworkStatus)}>
-          <option value="已提交">已提交</option>
-          <option value="未提交">未提交</option>
-        </select>
-      </label>
-      <label>
-        <span>作业内容</span>
-        <textarea value={content} onChange={(e) => setContent(e.target.value)} placeholder="作业内容或备注" rows={2} />
-      </label>
-      <button className="primary" onClick={() => saveHomework({
-        id: uid(), studentId, classId: selClassId, courseId: selCourseId, date, status, content,
-      })}>新增作业</button>
+      {existing ? (
+        <p className="muted" style={{ gridColumn: '1 / -1', margin: '4px 0' }}>
+          该班级当天已有“{existing.status}”作业记录，请直接编辑上面的记录。
+        </p>
+      ) : (
+        <>
+          <label>
+            <span>作业状态</span>
+            <select value={status} onChange={(e) => setStatus(e.target.value as HomeworkStatus)}>
+              <option value="已提交">已提交</option>
+              <option value="未提交">未提交</option>
+            </select>
+          </label>
+          <label>
+            <span>作业内容</span>
+            <textarea value={content} onChange={(e) => setContent(e.target.value)} placeholder="作业内容或备注" rows={2} />
+          </label>
+          <button className="primary" onClick={() => saveHomework({
+            id: uid(), studentId, classId: activeClassId, courseId: selCourseId, date, status, content,
+          })}>新增作业</button>
+        </>
+      )}
     </div>
   );
 }
